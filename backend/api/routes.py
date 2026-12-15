@@ -22,6 +22,7 @@ from services.activity  import build_activity_groups, groups_to_dict
 from services.graph     import Node
 from services.sgg       import build_scene_graph
 from services.vtt       import verify_edges
+from services.audit     import run_audit, available_providers
 
 logger = get_logger(__name__)
 
@@ -428,6 +429,68 @@ async def mask(
 
 
                                                                                 
+
+@router.get("/audit/providers", summary="Which VLM providers have API keys configured")
+async def audit_providers():
+    return {"providers": available_providers()}
+
+
+@router.post("/audit", summary="Prove-it: verify a VLM's claims about an image with mask geometry", dependencies=[Depends(rate_limit)])
+async def audit(
+    request:   Request,
+    image:     UploadFile = File(...),
+    providers: str        = Form("claude,openai", description="Comma-separated: claude, openai"),
+    claims:    str        = Form("", description="Optional free-text claims to verify"),
+):
+    """
+    Asks each provider to describe the image, extracts its spatial claims, and verifies
+    each claim against SAM 3 masks. No DB writes; the result is cached in memory
+    (GET /audit/{id}) for re-fetching masks.
+    """
+    audit_id = uuid.uuid4().hex
+    start_time = time.time()
+
+    if image.content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(status_code=415, detail=f"Unsupported image type '{image.content_type}'.")
+    image_bytes = await image.read()
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds 20MB limit.")
+    if len(image_bytes) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+
+    models = request.app.state.models
+    if models.get("sam3") is None:
+        raise HTTPException(status_code=503, detail="SAM 3 model is not loaded.")
+
+    provider_list = [p.strip().lower() for p in providers.split(",") if p.strip()]
+    if not provider_list and not claims.strip():
+        raise HTTPException(status_code=400, detail="Pick at least one provider or type a claim.")
+
+    try:
+        result = await run_audit(image_bytes, image.content_type, provider_list, claims, models)
+    except Exception as e:
+        logger.error(f"[{audit_id}] Audit failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Audit error: {e}")
+
+    payload = {
+        "id": audit_id,
+        "mode": "audit",
+        **result,
+        "inference_ms": int((time.time() - start_time) * 1000),
+        "created_at": _utc_now(),
+    }
+    _cache_write(request, f"audit:{audit_id}", {"payload": payload})
+    logger.info(f"[{audit_id}] Audit done in {payload['inference_ms']}ms — {result['summary']}")
+    return JSONResponse(payload)
+
+
+@router.get("/audit/{audit_id}", summary="Fetch a recent audit result from the in-memory cache")
+async def get_audit(request: Request, audit_id: str):
+    cached = _cache_read(request, f"audit:{audit_id}")
+    if cached is None:
+        raise HTTPException(status_code=410, detail="Audit expired. Please run it again.")
+    return JSONResponse(cached["payload"])
+
 
 def _cache_write(request: Request, query_id: str, data: dict) -> None:
     """Writes to the discovery cache with TTL and max-entry enforcement."""

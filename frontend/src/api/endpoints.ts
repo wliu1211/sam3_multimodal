@@ -1,6 +1,7 @@
 import { apiClient } from "./client";
 import type { QueryRequest, QueryResponse, DiscoveryResponse, MaskResponse } from "../types/query";
 import type { QueryHistoryResponse } from "../types/history";
+import type { AuditResponse, AuditProvidersResponse } from "../types/audit";
 export async function submitQuery(request: QueryRequest): Promise<QueryResponse> {
     const form = new FormData();
     form.append("image", request.image);
@@ -21,6 +22,18 @@ export async function maskGroup(queryId: string, nodeIds: string[], color: strin
     form.append("color", color);
     const response = await apiClient.post<MaskResponse>("/mask", form);
     return response.data;
+}
+export async function auditImage(image: File, providers: string[], claims: string): Promise<AuditResponse> {
+    const form = new FormData();
+    form.append("image", image);
+    form.append("providers", providers.join(","));
+    form.append("claims", claims);
+    const response = await apiClient.post<AuditResponse>("/audit", form, { timeout: 300000 });
+    return response.data;
+}
+export async function fetchAuditProviders(): Promise<Record<string, boolean>> {
+    const response = await apiClient.get<AuditProvidersResponse>("/audit/providers");
+    return response.data.providers;
 }
 export async function fetchQueryById(id: string): Promise<QueryResponse> {
     const response = await apiClient.get<QueryResponse>(`/query/${id}`);

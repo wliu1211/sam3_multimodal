@@ -9,4 +9,5 @@ storage/uploads/
 storage/results/
 db/queries.db
 *.pt
-*.pth
+*.pth.DS_Store
+bench/cache/

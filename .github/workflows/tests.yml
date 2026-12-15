@@ -1,0 +1,17 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  geometry:
+    # Prove-it verdict geometry + bench logic. numpy only, so no torch install is needed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy pytest pytest-asyncio
+      - run: pytest -q tests/test_verifier.py tests/test_bench_mapping.py

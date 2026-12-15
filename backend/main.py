@@ -31,62 +31,36 @@ LOGS_DIR      = PROJECT_ROOT / "logs"
                                                  
 for directory in [RESULTS_DIR, UPLOADS_DIR, LOGS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
-
-                                                                                
-
-                                                
-                                                                
-                                                                              
 models: dict = {}
 
-                                                                                
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+
+def get_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_models(models: dict | None = None, include_ram: bool = True) -> dict:
     """
-    Runs startup logic before the server accepts requests,
-    and teardown logic after it shuts down.
-
-    Startup order:
-      1. Initialise SQLite database + schema
-      2. Load SAM 3 model weights into memory
-      3. Load CLIP model weights into memory
+    Loads SAM 3, CLIP and (optionally) RAM++ into *models* and returns it.
+    Shared by the FastAPI lifespan and scripts/bench_vsr.py so both load identically.
+    A model that fails to load is set to None with a warning; it never raises.
     """
+    models = {} if models is None else models
 
-                 
-    print("[startup] Initialising database...")
-    await init_db()
-
-              
     logger.info("[startup] Loading SAM 3...")
     t0 = time.time()
     try:
         from sam3.model_builder import build_sam3_image_model
-        from sam3.model.sam3_image_processor import Sam3Processor
-        from pathlib import Path as _Path
+        from services.sam3_scored import ScoredSam3Processor
 
         sam3_checkpoint = MODELS_DIR / "sam3" / "sam3.pt"
-
         if not sam3_checkpoint.exists():
             raise FileNotFoundError(
                 f"SAM 3 weights not found at {sam3_checkpoint}. "
                 "Run: python scripts/download_models.py"
             )
-
-                                                                              
-                                                                      
-        bpe_path = _Path(build_sam3_image_model.__module__.replace(".", "/")).parent
-        bpe_path = _Path(build_sam3_image_model.__code__.co_filename).parent / "assets" / "bpe_simple_vocab_16e6.txt.gz"
-        def get_device() -> str:
-            if torch.cuda.is_available():
-                return "cuda"
-                                                                         
-                                                                            
-                                                                                 
-            return "cpu"
-
+        bpe_path = Path(build_sam3_image_model.__code__.co_filename).parent / "assets" / "bpe_simple_vocab_16e6.txt.gz"
         device = get_device()
-
         sam3_model = build_sam3_image_model(
             bpe_path        = str(bpe_path),
             device          = device,
@@ -94,19 +68,13 @@ async def lifespan(app: FastAPI):
             checkpoint_path = str(sam3_checkpoint),
             load_from_HF    = False,
         )
-                                                                                 
-                                                                              
-                                                                             
         sam3_model = sam3_model.float()
-                                                               
-        models["sam3"] = Sam3Processor(sam3_model, device=device)
+        models["sam3"] = ScoredSam3Processor(sam3_model, device=device)
         logger.info(f"[startup] SAM 3 loaded in {time.time() - t0:.1f}s on {device}")
-
     except Exception as e:
         logger.warning(f"[startup] SAM 3 failed to load — {e}")
         models["sam3"] = None
 
-             
     print("[startup] Loading CLIP...")
     t1 = time.time()
     try:
@@ -117,28 +85,26 @@ async def lifespan(app: FastAPI):
             pretrained="openai",
             cache_dir=str(MODELS_DIR / "clip"),
         )
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = get_device()
         clip_model = clip_model.to(device).eval()
-
-        models["clip"]          = clip_model
+        models["clip"]            = clip_model
         models["clip_preprocess"] = clip_preprocess
         models["clip_tokenizer"]  = open_clip.get_tokenizer("ViT-L-14")
         models["device"]          = device
-
         print(f"[startup] CLIP loaded in {time.time() - t1:.1f}s on {device}")
-
     except Exception as e:
         print(f"[startup] WARNING: CLIP failed to load — {e}")
         models["clip"] = None
-    
-                                   
+
+    if not include_ram:
+        return models
+
     logger.info("[startup] Loading RAM++...")
     t2 = time.time()
     try:
         from ram.models import ram_plus
 
         ram_checkpoint = MODELS_DIR / "ram" / "ram_plus_swin_large_14m.pth"
-
         if not ram_checkpoint.exists():
             logger.warning(
                 f"[startup] RAM++ weights not found at {ram_checkpoint}. "
@@ -146,15 +112,10 @@ async def lifespan(app: FastAPI):
             )
             models["ram"] = None
         else:
-            ram_model = ram_plus(
-                pretrained=str(ram_checkpoint),
-                image_size=384,
-                vit="swin_l",
-            )
+            ram_model = ram_plus(pretrained=str(ram_checkpoint), image_size=384, vit="swin_l")
             ram_model.eval()
             models["ram"] = ram_model
             logger.info(f"[startup] RAM++ loaded in {time.time() - t2:.1f}s")
-
     except ImportError:
         logger.warning("[startup] recognize-anything not installed — RAM++ unavailable. "
                        "pip install recognize-anything")
@@ -163,21 +124,35 @@ async def lifespan(app: FastAPI):
         logger.warning(f"[startup] RAM++ failed to load — {e}")
         models["ram"] = None
 
-                                          
+    return models
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Runs startup logic before the server accepts requests,
+    and teardown logic after it shuts down.
+
+    Startup order:
+      1. Initialise SQLite database + schema
+      2. Load SAM 3, CLIP and RAM++ (load_models)
+    """
+    print("[startup] Initialising database...")
+    await init_db()
+
+    load_models(models)
+
     app.state.models = models
     app.state.discovery_cache = {}
 
     gpu_status = "GPU" if torch.cuda.is_available() else "CPU"
     print(f"[startup] Server ready · {gpu_status} · SAM3={'✓' if models.get('sam3') else '✗'} · CLIP={'✓' if models.get('clip') else '✗'} · RAM++={'✓' if models.get('ram') else '✗'}")
 
-    yield                                                
+    yield
 
-              
     print("[shutdown] Cleaning up...")
     models.clear()
 
-
-                                                                                
 
 app = FastAPI(
     title="Multimodel Visual Query",
