@@ -12,6 +12,8 @@ SAM 3 API reference:
 """
 
 import io
+import re
+import contextlib
 import os
 import base64
 import torch
@@ -64,16 +66,34 @@ def _maybe_downscale(
 
 
 def _mask_to_uint8_hw(mask) -> np.ndarray:
-    """SAM 3 returns masks as torch.BoolTensor (H, W) or numpy; RLE encoder needs uint8 ndarray."""
+    """SAM 3 returns masks as (1, H, W) or (H, W) bool tensors/arrays; callers need uint8 (H, W)."""
     if isinstance(mask, torch.Tensor):
-        return mask.detach().cpu().numpy().astype(np.uint8, copy=False)
-    return np.asarray(mask, dtype=np.uint8)
+        mask = mask.detach().cpu().numpy()
+    mask = np.asarray(mask, dtype=np.uint8)
+    return mask.reshape(mask.shape[-2:])
 
 
 def _to_float_scalar(x) -> float:
     if isinstance(x, torch.Tensor):
         return float(x.detach().cpu().item())
     return float(x)
+
+
+@contextlib.contextmanager
+def sam3_inference(processor):
+    """
+    Context for every SAM 3 forward pass: inference_mode, plus bf16 autocast on CUDA.
+
+    SAM 3's ViT MLP (sam3/perflib/fused.py) always casts to bfloat16, so the
+    fp32-loaded model only runs inside autocast, as in Meta's examples. Outputs
+    stay convertible: masks are bool, scores/boxes go through .item()/.tolist().
+    """
+    device = str(getattr(processor, "device", "cpu"))
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(torch.inference_mode())
+        if device.startswith("cuda"):
+            stack.enter_context(torch.autocast(device_type="cuda", dtype=torch.bfloat16))
+        yield
 
 
 def _box_to_int_xyxy(box) -> tuple[int, int, int, int]:
@@ -108,6 +128,90 @@ def _has_attributes(target: dict) -> bool:
         or attrs.get("type")
         or attrs.get("other")
     )
+
+
+def dedup_instances(instances: list[dict]) -> list[dict]:
+    """Public alias of the IoU dedup used by /query (instances need base_class, confidence, bounding_box)."""
+    return _dedup_instances(instances)
+
+
+PAIR_MIN_SCORE = 0.5
+
+
+def instance_slug(noun: str) -> str:
+    """Instance-id prefix. Hyphens, not underscores: the frontend camel-cases JSON keys."""
+    return re.sub(r"[^a-z0-9]+", "-", noun.lower()).strip("-")
+
+
+def detect_nouns(image_pil: Image.Image, nouns: list[str], models: dict) -> dict[str, dict]:
+    """
+    Batched SAM 3 detection for the Prove-it verifier.
+
+    Encodes the (downscaled) image once, then runs one text prompt per unique noun.
+    Returns {noun: {"max_prob": float, "instances": [ {id, base_class, bounding_box,
+    mask (uint8 H×W at ORIGINAL size), confidence} ]}}.
+    Instances are filtered to score >= PAIR_MIN_SCORE, small boxes dropped, and
+    IoU-deduplicated exactly like /query. max_prob is the best presence-weighted
+    score before SAM 3's cutoff (0.0 when the fork patch is absent and nothing passed).
+    Synchronous: callers hold GpuQueue.
+    """
+    processor = models.get("sam3")
+    if processor is None:
+        raise RuntimeError("SAM 3 model is not loaded. Check startup logs.")
+
+    img_w, img_h = image_pil.size
+    sam_pil, sx, sy = _maybe_downscale(image_pil, SAM_INPUT_MAX_SIDE)
+
+    unique: list[str] = []
+    for n in nouns:
+        n = (n or "").strip().lower()
+        if n and n not in unique:
+            unique.append(n)
+
+    results: dict[str, dict] = {}
+    if not unique:
+        return results
+
+    with sam3_inference(processor):
+        state = processor.set_image(sam_pil)
+        for noun in unique:
+            state.pop("max_prob", None)          # never reuse the previous noun's score
+            state = processor.set_text_prompt(noun, state)
+            masks, boxes, scores = state.get("masks"), state.get("boxes"), state.get("scores")
+            n = 0 if scores is None else len(scores)
+            float_scores = [_to_float_scalar(scores[i]) for i in range(n)]
+            max_prob = state.get("max_prob")
+            if max_prob is None:
+                max_prob = max(float_scores) if float_scores else 0.0
+
+            raw: list[dict] = []
+            for i in range(n):
+                score = float_scores[i]
+                if score < PAIR_MIN_SCORE:
+                    continue
+                x1, y1, x2, y2 = _box_to_int_xyxy(boxes[i])
+                box = {"x1": round(x1 * sx), "y1": round(y1 * sy),
+                       "x2": round(x2 * sx), "y2": round(y2 * sy)}
+                area = max(0, box["x2"] - box["x1"]) * max(0, box["y2"] - box["y1"])
+                if area / float(img_w * img_h) < MIN_BOX_AREA_FRACTION:
+                    continue
+                mask = _mask_to_uint8_hw(masks[i])
+                if mask.shape != (img_h, img_w):
+                    mask = np.array(Image.fromarray(mask).resize((img_w, img_h), Image.NEAREST))
+                raw.append({"base_class": noun, "bounding_box": box, "mask": mask, "confidence": score})
+
+            raw = sorted(raw, key=lambda d: d["confidence"], reverse=True)[:MAX_DETECTIONS_PER_CLASS]
+            kept = dedup_instances(raw)
+            for j, inst in enumerate(kept):
+                inst["id"] = f"{instance_slug(noun)}#{j}"
+            results[noun] = {"max_prob": float(max_prob), "instances": kept}
+
+    return results
+
+
+def clip_score(crop: Image.Image, description: str, models: dict) -> float:
+    """Public wrapper over the CLIP positive-vs-negative score (used by the bench --clip ablation)."""
+    return _score_with_clip(crop, description, models)
 
 
 def _dedup_instances(instances: list[dict]) -> list[dict]:
@@ -327,7 +431,7 @@ def _detect_with_sam3(
     if processor is None:
         raise RuntimeError("SAM 3 model is not loaded. Check startup logs.")
 
-    with torch.inference_mode():
+    with sam3_inference(processor):
         state = processor.set_image(image_pil)
         state = processor.set_text_prompt(base_class, state)
 

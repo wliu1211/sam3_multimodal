@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from services.graph import Node
-from services.vision import _score_with_clip, _crop_instance, _encode_mask_rle
+from services.vision import _score_with_clip, _crop_instance, _encode_mask_rle, sam3_inference
 from middleware.queue import GpuQueue                                                                      
                                                              
 MAX_CONCEPTS = 8
@@ -230,7 +230,7 @@ def _detect_concept(
 
     try:
         image_np = np.array(image_pil)
-        with torch.inference_mode():
+        with sam3_inference(processor):
             state = processor.set_image(image_pil)
             state = processor.set_text_prompt(concept, state)
 
