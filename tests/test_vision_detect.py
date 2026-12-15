@@ -102,3 +102,10 @@ def test_sam3_runs_under_bf16_autocast_on_cuda(monkeypatch, device, expect_autoc
     proc.device = device
     vision.detect_nouns(Image.new("RGB", (100, 100)), ["dog"], {"sam3": proc})
     assert seen == ([("cuda", vision.torch.bfloat16)] if expect_autocast else [])
+
+
+def test_mask_to_uint8_hw_drops_leading_channel():
+    import torch
+    m = torch.zeros(1, 4, 6, dtype=torch.bool)
+    out = vision._mask_to_uint8_hw(m)
+    assert out.shape == (4, 6) and out.dtype == np.uint8

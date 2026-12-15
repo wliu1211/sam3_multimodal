@@ -66,10 +66,11 @@ def _maybe_downscale(
 
 
 def _mask_to_uint8_hw(mask) -> np.ndarray:
-    """SAM 3 returns masks as torch.BoolTensor (H, W) or numpy; RLE encoder needs uint8 ndarray."""
+    """SAM 3 returns masks as (1, H, W) or (H, W) bool tensors/arrays; callers need uint8 (H, W)."""
     if isinstance(mask, torch.Tensor):
-        return mask.detach().cpu().numpy().astype(np.uint8, copy=False)
-    return np.asarray(mask, dtype=np.uint8)
+        mask = mask.detach().cpu().numpy()
+    mask = np.asarray(mask, dtype=np.uint8)
+    return mask.reshape(mask.shape[-2:])
 
 
 def _to_float_scalar(x) -> float:

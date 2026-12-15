@@ -34,3 +34,8 @@ httpx==0.28.1
 
 pytest==8.3.4
 pytest-asyncio==0.25.0
+# SAM 3 package deps (sam3 pins numpy<2, so install it with: pip install -e ./sam3 --no-deps)
+timm>=1.0.17
+ftfy==6.1.1
+regex
+iopath>=0.1.10
